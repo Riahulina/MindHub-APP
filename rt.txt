@@ -1,0 +1,656 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import 'chat_unread_store.dart';
+
+/// Membungkus ikon (mis. ikon tab Chat) dengan angka total pesan belum dibaca.
+class ChatUnreadBadge extends StatelessWidget {
+  const ChatUnreadBadge({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = context.watch<ChatUnreadStore>().total;
+    return Badge(
+      isLabelVisible: n > 0,
+      label: Text(n > 99 ? '99+' : '$n'),
+      child: child,
+    );
+  }
+}
+
+/// Angka belum dibaca untuk satu baris percakapan di daftar chat.
+class ConversationUnreadPill extends StatelessWidget {
+  const ConversationUnreadPill({super.key, required this.conversationId});
+
+  final int conversationId;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = context.select<ChatUnreadStore, int>((s) => s.unreadOf(conversationId));
+    if (n <= 0) return const SizedBox.shrink();
+    return Container(
+      constraints: const BoxConstraints(minWidth: 22),
+      height: 22,
+      padding: const EdgeInsets.symmetric(horizontal: 7),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(color: const Color(0xFF2563EB), borderRadius: BorderRadius.circular(11)),
+      child: Text(n > 99 ? '99+' : '$n',
+          style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+    );
+  }
+}
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../../core/api_client.dart';
+import 'realtime_client.dart';
+
+int _n(dynamic v) => v is num ? v.toInt() : (int.tryParse('$v') ?? 0);
+
+/// Angka pesan belum dibaca (total dan per percakapan).
+/// Awalnya diambil dari server, lalu diperbarui seketika oleh siaran realtime.
+class ChatUnreadStore extends ChangeNotifier {
+  ChatUnreadStore(this._api, this._rt) {
+    _subs.add(_rt.events.listen(_onEvent));
+    _subs.add(_rt.reconnected.listen((_) => refresh()));
+  }
+
+  final ApiClient _api;
+  final RealtimeClient _rt;
+  final List<StreamSubscription> _subs = [];
+  bool _disposed = false;
+
+  int total = 0;
+  Map<int, int> byConversation = {};
+
+  int unreadOf(int conversationId) => byConversation[conversationId] ?? 0;
+
+  Future<void> refresh() async {
+    try {
+      final res = await _api.dio.get('/chat/unread');
+      final m = Map<String, dynamic>.from(res.data as Map);
+      total = _n(m['total']);
+      final conv = m['conversations'];
+      byConversation = {
+        if (conv is Map) for (final e in conv.entries) _n(e.key): _n(e.value),
+      };
+      notifyListeners();
+    } catch (_) {
+      // tetap pakai angka terakhir
+    }
+  }
+
+  void clear() {
+    total = 0;
+    byConversation = {};
+    notifyListeners();
+  }
+
+  void _onEvent(RealtimeEvent e) {
+    if (e.name != 'message.created' && e.name != 'unread.changed') return;
+    final cid = e.data['conversation_id'];
+    if (cid == null) return;
+    byConversation = {...byConversation, _n(cid): _n(e.data['unread_in_conversation'])};
+    total = _n(e.data['total_unread']);
+    notifyListeners();
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    for (final s in _subs) {
+      s.cancel();
+    }
+    super.dispose();
+  }
+}
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../auth/auth_controller.dart';
+import 'chat_unread_store.dart';
+import 'realtime_client.dart';
+
+/// Menyalakan koneksi realtime saat pengguna login dan mematikannya saat logout.
+/// Dipasang sekali di MaterialApp.router(builder: ...).
+class RealtimeBinder extends StatefulWidget {
+  const RealtimeBinder({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<RealtimeBinder> createState() => _RealtimeBinderState();
+}
+
+class _RealtimeBinderState extends State<RealtimeBinder> {
+  int? _lastUserId;
+
+  @override
+  Widget build(BuildContext context) {
+    final auth = context.watch<AuthController>();
+    final rt = context.read<RealtimeClient>();
+    final unread = context.read<ChatUnreadStore>();
+
+    final uid = auth.status == AuthStatus.authenticated ? auth.user?.id : null;
+    if (uid != _lastUserId) {
+      _lastUserId = uid;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (uid != null) {
+          rt.start(uid);
+          unread.refresh();
+        } else {
+          rt.stop();
+          unread.clear();
+        }
+      });
+    }
+    return widget.child;
+  }
+}
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import '../../core/api_client.dart';
+import '../../core/config.dart';
+
+enum RealtimeStatus { disconnected, connecting, connected }
+
+class RealtimeEvent {
+  RealtimeEvent(this.name, this.data);
+
+  final String name;
+  final Map<String, dynamic> data;
+}
+
+int? _int(dynamic v) => v is int ? v : (v is num ? v.toInt() : int.tryParse('$v'));
+
+/// Pesan baru untuk pengguna ini.
+class ChatMessageEvent {
+  ChatMessageEvent({required this.conversationId, required this.message, this.unreadInConversation, this.totalUnread});
+
+  final int conversationId;
+  final Map<String, dynamic> message;
+  final int? unreadInConversation;
+  final int? totalUnread;
+
+  int get messageId => _int(message['id']) ?? 0;
+  int? get senderId => _int(message['sender_id']);
+  String get body => (message['body'] ?? '') as String;
+
+  static ChatMessageEvent? from(RealtimeEvent e) {
+    final cid = _int(e.data['conversation_id']);
+    final msg = e.data['message'];
+    if (cid == null || msg is! Map) return null;
+    return ChatMessageEvent(
+      conversationId: cid,
+      message: Map<String, dynamic>.from(msg),
+      unreadInConversation: _int(e.data['unread_in_conversation']),
+      totalUnread: _int(e.data['total_unread']),
+    );
+  }
+}
+
+/// Lawan bicara sudah membaca percakapan (untuk centang dibaca).
+class ConversationReadEvent {
+  ConversationReadEvent({required this.conversationId, required this.readerId});
+
+  final int conversationId;
+  final int readerId;
+
+  static ConversationReadEvent? from(RealtimeEvent e) {
+    final cid = _int(e.data['conversation_id']);
+    final rid = _int(e.data['reader_id']);
+    if (cid == null || rid == null) return null;
+    return ConversationReadEvent(conversationId: cid, readerId: rid);
+  }
+}
+
+/// Klien WebSocket ringan untuk Laravel Reverb (protokol Pusher), tanpa plugin native.
+/// - Satu channel pribadi per pengguna: private-user.{id}
+/// - Sambung ulang otomatis; saat aplikasi ke latar belakang koneksi ditutup, saat kembali disambung lagi.
+/// - [reconnected] berbunyi setiap kali (kembali) tersambung: saatnya memuat ulang data yang mungkin terlewat.
+class RealtimeClient with WidgetsBindingObserver {
+  RealtimeClient(this._api);
+
+  final ApiClient _api;
+
+  final ValueNotifier<RealtimeStatus> status = ValueNotifier(RealtimeStatus.disconnected);
+  final StreamController<RealtimeEvent> _events = StreamController<RealtimeEvent>.broadcast();
+  final StreamController<void> _reconnected = StreamController<void>.broadcast();
+
+  Stream<RealtimeEvent> get events => _events.stream;
+  Stream<void> get reconnected => _reconnected.stream;
+
+  Stream<ChatMessageEvent> get messages => events
+      .where((e) => e.name == 'message.created')
+      .map(ChatMessageEvent.from)
+      .where((e) => e != null)
+      .cast<ChatMessageEvent>();
+
+  Stream<ConversationReadEvent> get reads => events
+      .where((e) => e.name == 'conversation.read')
+      .map(ConversationReadEvent.from)
+      .where((e) => e != null)
+      .cast<ConversationReadEvent>();
+
+  int? _userId;
+  bool _want = false;
+  bool _observing = false;
+  WebSocketChannel? _ws;
+  StreamSubscription? _sub;
+  Timer? _pingTimer;
+  Timer? _retryTimer;
+  int _attempt = 0;
+  String? _socketId;
+  Map<String, dynamic>? _cfg;
+
+  String get _channel => 'private-user.$_userId';
+
+  void _log(String m) {
+    if (kDebugMode) debugPrint('[realtime] $m');
+  }
+
+  /// Mulai (dipanggil setelah login).
+  void start(int userId) {
+    if (_want && _userId == userId) return;
+    _closeSocket();
+    _userId = userId;
+    _want = true;
+    if (!_observing) {
+      WidgetsBinding.instance.addObserver(this);
+      _observing = true;
+    }
+    _attempt = 0;
+    _connect();
+  }
+
+  /// Berhenti (dipanggil saat logout).
+  void stop() {
+    _want = false;
+    _userId = null;
+    _closeSocket();
+    _retryTimer?.cancel();
+    if (_observing) {
+      WidgetsBinding.instance.removeObserver(this);
+      _observing = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_want) return;
+    if (state == AppLifecycleState.resumed) {
+      _attempt = 0;
+      if (status.value == RealtimeStatus.disconnected) _connect();
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      _retryTimer?.cancel();
+      _closeSocket();
+    }
+  }
+
+  Future<Map<String, dynamic>> _loadConfig() async {
+    final res = await _api.dio.get('/realtime/config');
+    return Map<String, dynamic>.from(res.data as Map);
+  }
+
+  Future<void> _connect() async {
+    if (!_want || status.value != RealtimeStatus.disconnected) return;
+    _retryTimer?.cancel();
+    status.value = RealtimeStatus.connecting;
+
+    try {
+      final cfg = _cfg ??= await _loadConfig();
+      final cfgHost = cfg['host'] as String?;
+      final host = (cfgHost != null && cfgHost.isNotEmpty) ? cfgHost : Uri.parse(AppConfig.apiBaseUrl).host;
+
+      final uri = Uri(
+        scheme: cfg['scheme'] as String? ?? 'ws',
+        host: host,
+        port: _int(cfg['port']) ?? 8080,
+        path: '/app/${cfg['app_key']}',
+        queryParameters: {'protocol': '7', 'client': 'mindhub-flutter', 'version': '1.0'},
+      );
+      _log('menyambung ke $uri');
+
+      final ws = WebSocketChannel.connect(uri);
+      await ws.ready;
+      if (!_want) {
+        ws.sink.close();
+        status.value = RealtimeStatus.disconnected;
+        return;
+      }
+      _ws = ws;
+      _sub = ws.stream.listen(_onFrame, onDone: _onClosed, onError: (_) => _onClosed());
+    } catch (e) {
+      _log('gagal menyambung: $e');
+      _cfg = null; // ambil ulang konfigurasi pada percobaan berikutnya
+      _closeSocket();
+      _scheduleRetry();
+    }
+  }
+
+  Map<String, dynamic> _asMap(dynamic data) {
+    try {
+      if (data is String) {
+        if (data.isEmpty) return {};
+        final d = jsonDecode(data);
+        return d is Map ? Map<String, dynamic>.from(d) : {};
+      }
+      if (data is Map) return Map<String, dynamic>.from(data);
+    } catch (_) {}
+    return {};
+  }
+
+  void _onFrame(dynamic raw) {
+    if (raw is! String) return;
+    Map<String, dynamic> frame;
+    try {
+      frame = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    } catch (_) {
+      return;
+    }
+    final event = (frame['event'] ?? '') as String;
+    final data = _asMap(frame['data']);
+
+    switch (event) {
+      case 'pusher:connection_established':
+        _socketId = data['socket_id'] as String?;
+        _startPing();
+        unawaited(_subscribe());
+        break;
+      case 'pusher:ping':
+        _send({'event': 'pusher:pong', 'data': {}});
+        break;
+      case 'pusher_internal:subscription_succeeded':
+        if (frame['channel'] == _channel) {
+          status.value = RealtimeStatus.connected;
+          _attempt = 0;
+          _log('tersambung dan berlangganan $_channel');
+          _reconnected.add(null);
+        }
+        break;
+      case 'pusher:error':
+        _log('error dari server: $data');
+        break;
+      default:
+        if (!event.startsWith('pusher') && frame['channel'] == _channel) {
+          _events.add(RealtimeEvent(event, data));
+        }
+    }
+  }
+
+  Future<void> _subscribe() async {
+    final socketId = _socketId;
+    if (socketId == null || _userId == null) return;
+    try {
+      final res = await _api.dio.post('/broadcasting/auth', data: {
+        'socket_id': socketId,
+        'channel_name': _channel,
+      });
+      final auth = (res.data as Map)['auth'];
+      _send({
+        'event': 'pusher:subscribe',
+        'data': {'auth': auth, 'channel': _channel},
+      });
+    } catch (e) {
+      _log('otorisasi channel gagal: $e');
+      _closeSocket();
+      _scheduleRetry();
+    }
+  }
+
+  void _send(Map<String, dynamic> m) {
+    try {
+      _ws?.sink.add(jsonEncode(m));
+    } catch (_) {}
+  }
+
+  void _startPing() {
+    _pingTimer?.cancel();
+    _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) => _send({'event': 'pusher:ping', 'data': {}}));
+  }
+
+  void _onClosed() {
+    _log('koneksi terputus');
+    _closeSocket();
+    if (_want) _scheduleRetry();
+  }
+
+  void _closeSocket() {
+    _pingTimer?.cancel();
+    _sub?.cancel();
+    _sub = null;
+    try {
+      _ws?.sink.close();
+    } catch (_) {}
+    _ws = null;
+    _socketId = null;
+    status.value = RealtimeStatus.disconnected;
+  }
+
+  void _scheduleRetry() {
+    if (!_want) return;
+    _retryTimer?.cancel();
+    final secs = min(1 << min(_attempt, 5), 20);
+    _attempt++;
+    final delay = Duration(milliseconds: secs * 1000 + Random().nextInt(500));
+    _log('coba lagi dalam ${delay.inSeconds}s');
+    _retryTimer = Timer(delay, _connect);
+  }
+}
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import 'api_client.dart';
+import 'realtime_config.dart';
+
+class RtEvent {
+  RtEvent(this.name, this.data);
+
+  /// Mis. 'chat.message', 'notification.new', atau 'reconnected' (tersambung lagi setelah putus).
+  final String name;
+  final Map<String, dynamic> data;
+}
+
+/// Klien realtime untuk Laravel Reverb (protokol Pusher), ditulis langsung tanpa paket tambahan.
+/// Satu saluran pribadi per pengguna (private-user.{id}). Bila putus, menyambung ulang otomatis;
+/// layar tetap punya polling cadangan, jadi realtime hanya mempercepat.
+class Realtime extends ChangeNotifier {
+  Realtime._();
+  static final Realtime instance = Realtime._();
+
+  final StreamController<RtEvent> _events =
+      StreamController<RtEvent>.broadcast();
+  Stream<RtEvent> get events => _events.stream;
+
+  bool connected = false;
+
+  ApiClient? _api;
+  int? _userId;
+  WebSocketChannel? _ch;
+  Timer? _retry;
+  Timer? _idle;
+  int _attempt = 0;
+  bool _wanted = false;
+  bool _everConnected = false;
+
+  void connect(ApiClient api, int userId) {
+    if (_wanted && _userId == userId) {
+      ensureConnected();
+      return;
+    }
+    disconnect();
+    _api = api;
+    _userId = userId;
+    _wanted = true;
+    _everConnected = false;
+    _open();
+  }
+
+  void disconnect() {
+    _wanted = false;
+    _retry?.cancel();
+    _idle?.cancel();
+    _closeSocket();
+    _setConnected(false);
+    _userId = null;
+  }
+
+  /// Dipanggil saat aplikasi kembali ke depan: pastikan tersambung.
+  void ensureConnected() {
+    if (_wanted && _ch == null && _retry == null) _open();
+  }
+
+  void _setConnected(bool v) {
+    if (connected == v) return;
+    connected = v;
+    notifyListeners();
+  }
+
+  void _closeSocket() {
+    final ch = _ch;
+    _ch = null;
+    try {
+      ch?.sink.close();
+    } catch (_) {}
+  }
+
+  Future<void> _open() async {
+    if (!_wanted || _ch != null) return;
+    final uri = Uri.parse(
+      '$reverbScheme://$reverbHost:$reverbPort/app/$reverbKey?protocol=7&client=mindhub&version=1.0',
+    );
+    try {
+      final ch = WebSocketChannel.connect(uri);
+      _ch = ch;
+      await ch.ready;
+      ch.stream.listen(
+        (raw) => _onMessage(ch, raw),
+        onDone: () => _onClosed(ch),
+        onError: (_) => _onClosed(ch),
+        cancelOnError: true,
+      );
+      _resetIdle(ch);
+    } catch (_) {
+      _ch = null;
+      _scheduleRetry();
+    }
+  }
+
+  void _resetIdle(WebSocketChannel ch) {
+    _idle?.cancel();
+    // Server mengirim ping berkala; bila lama sunyi, anggap putus.
+    _idle = Timer(const Duration(seconds: 150), () {
+      if (identical(_ch, ch)) _onClosed(ch);
+    });
+  }
+
+  void _onClosed(WebSocketChannel ch) {
+    if (!identical(_ch, ch)) return;
+    _ch = null;
+    _idle?.cancel();
+    try {
+      ch.sink.close();
+    } catch (_) {}
+    _setConnected(false);
+    _scheduleRetry();
+  }
+
+  void _scheduleRetry() {
+    if (!_wanted || _retry != null) return;
+    final secs = [2, 4, 8, 16, 30][_attempt.clamp(0, 4)];
+    _attempt++;
+    _retry = Timer(Duration(seconds: secs), () {
+      _retry = null;
+      _open();
+    });
+  }
+
+  void _send(WebSocketChannel ch, Map<String, dynamic> m) {
+    try {
+      ch.sink.add(jsonEncode(m));
+    } catch (_) {}
+  }
+
+  Future<void> _onMessage(WebSocketChannel ch, dynamic raw) async {
+    if (!identical(_ch, ch)) return;
+    _resetIdle(ch);
+    Map<String, dynamic> msg;
+    try {
+      msg = Map<String, dynamic>.from(jsonDecode(raw as String) as Map);
+    } catch (_) {
+      return;
+    }
+    final event = msg['event'] as String? ?? '';
+    final data = _decode(msg['data']);
+
+    switch (event) {
+      case 'pusher:connection_established':
+        await _subscribe(ch, (data['socket_id'] ?? '').toString());
+        break;
+      case 'pusher_internal:subscription_succeeded':
+        _attempt = 0;
+        _setConnected(true);
+        if (_everConnected) _events.add(RtEvent('reconnected', const {}));
+        _everConnected = true;
+        break;
+      case 'pusher:ping':
+        _send(ch, {'event': 'pusher:pong', 'data': {}});
+        break;
+      case 'pusher:error':
+        if (kDebugMode) debugPrint('realtime error: $data');
+        break;
+      default:
+        if (!event.startsWith('pusher')) _events.add(RtEvent(event, data));
+    }
+  }
+
+  Map<String, dynamic> _decode(dynamic d) {
+    try {
+      if (d is String && d.isNotEmpty)
+        return Map<String, dynamic>.from(jsonDecode(d) as Map);
+      if (d is Map) return Map<String, dynamic>.from(d);
+    } catch (_) {}
+    return const {};
+  }
+
+  Future<void> _subscribe(WebSocketChannel ch, String socketId) async {
+    final api = _api;
+    final uid = _userId;
+    if (api == null || uid == null || socketId.isEmpty) return;
+    final channel = 'private-user.$uid';
+    try {
+      final res = await api.dio.post(
+        '/realtime/auth',
+        data: {'socket_id': socketId, 'channel_name': channel},
+      );
+      final auth = (res.data as Map)['auth'] as String;
+      if (identical(_ch, ch)) {
+        _send(ch, {
+          'event': 'pusher:subscribe',
+          'data': {'auth': auth, 'channel': channel},
+        });
+      }
+    } on DioException {
+      // Mis. offline atau realtime belum dikonfigurasi: coba lagi nanti.
+      _onClosed(ch);
+    }
+  }
+}
